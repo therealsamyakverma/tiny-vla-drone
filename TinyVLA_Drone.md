@@ -13,7 +13,7 @@ Instruction Text ────► LanguageEncoder (T5-small, frozen)
                                       │
                         FeatureFusion (LoRA Linear layers)
                                       │
-                         PolicyDecoder (MLP → mean + logvar)
+                         PolicyDecoder (Diffusion: 1D CNN noise predictor)
                                       │
                         16 × 4 action sequence (vx, vy, vz, yaw)
 ```
@@ -22,10 +22,10 @@ Instruction Text ────► LanguageEncoder (T5-small, frozen)
 
 | Component | Details |
 |---|---|
-| Vision encoder | `vit_small_patch16_224.dino` via `timm`; last 2 transformer blocks + norm unfrozen |
-| Language encoder | `google-t5/t5-small` via `transformers`; fully frozen |
+| Vision encoder | `vit_small_patch16_224.dino` via `timm`; last 4 transformer blocks + norm unfrozen for better fine-tuning |
+| Language encoder | `google-t5/t5-small` via `transformers`; last transformer block unfrozen |
 | Fusion | 3-layer MLP with LoRA (rank 4), LayerNorm, GELU, Dropout |
-| Decoder | 4-layer MLP → mean head + logvar head, both reshaped to `[B, 16, 4]` |
+| Decoder | Denoising Diffusion Probabilistic Model (DDPM) utilizing a conditional 1D CNN with Mish activations. Generates `[B, 16, 4]` |
 | Action space | `[vx, vy, vz, yaw]` — clipped and normalized to `[-1, 1]` |
 
 ---
@@ -70,14 +70,11 @@ TRAINING_CONFIG = {
 
 ### Loss Function
 
-Negative log-likelihood over the predicted Gaussian distribution with a soft variance-floor penalty:
+Mean Squared Error (MSE) loss predicting the added noise in the diffusion forward process.
 
 ```
-loss = 0.5 * (logvar + (target - mean)² / (exp(logvar) + ε))
-     + 0.1 * relu(-logvar - 4.0)   # prevents variance collapse
+loss = mse_loss(noise_pred, true_noise)
 ```
-
-`logvar` is clamped to `[-4, 2]` to stabilize training.
 
 ### LR Schedule
 
@@ -135,7 +132,7 @@ model.load_state_dict(ckpt['model_state_dict'])
 model.eval()
 
 # Sample actions
-actions = model.sample_actions(front_image_tensor, ["Fly forward"], temperature=0.5)
+actions = model.sample_actions(front_image_tensor, ["Fly forward"])
 # actions: Tensor[1, 16, 4]  →  (vx, vy, vz, yaw) normalized to [-1, 1]
 ```
 
@@ -168,10 +165,10 @@ torch.save({
 
 ## Key Design Decisions
 
-- **Partial unfreezing**: Only the last 2 ViT blocks and the norm layer are trained; the language encoder stays fully frozen. This keeps the parameter count low and avoids overfitting on the ~108k total training samples.
+- **Unfreezing**: Unfrozen the last 4 blocks in the ViT-DINO encoder, and the last block of the T5 encoder, allowing for better adaptation to the drone domain.
 - **LoRA fusion**: Low-rank adaptation (rank 4) in the fusion MLP allows efficient fine-tuning with minimal extra parameters.
-- **Shard-by-shard loading**: Each 2,000-sample shard is loaded fresh to avoid memory blow-up on the full 54-shard dataset.
-- **Variance floor**: The `relu(-logvar - 4)` penalty prevents the logvar from collapsing to a constant, which would make the model output near-zero variance and ignore the image/text inputs.
+- **Diffusion Policy**: The model replaces the standard MLP decoder with a DDPM, improving the handling of multimodal action distributions and temporal dependencies in the 16-step flight path.
+- **Shard-by-shard loading**: Each 2,000-sample shard is loaded fresh to avoid memory blow-up on the full dataset. Kaggle persistence is implemented so progress is kept if notebook shuts down.
 
 ---
 
